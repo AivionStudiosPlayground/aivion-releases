@@ -1,0 +1,65 @@
+# Tries a version of Aivion on a fresh Windows, as a buyer installs it, before anyone gets it.
+# scripts/release.ps1 -Publish of the app uploads the version as a draft, which nobody sees,
+# starts this, and publishes the draft only once it passed. The machine is thrown away after.
+# Written by scripts/releases-repo.ps1 of the app, with .github/check/public-check.mjs.
+name: Try a version
+run-name: Try Aivion ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version of the draft to try, such as 0.88.0
+        required: true
+
+# A draft is seen only by who may write to the repository.
+permissions:
+  contents: write
+
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/check
+
+      - name: Fetch the installer and latest.yml of the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Not a version: $env:VERSION" }
+          gh release download "v$env:VERSION" --repo "$env:GITHUB_REPOSITORY" --pattern "Aivion-Setup-$env:VERSION.exe" --pattern latest.yml --dir "$env:RUNNER_TEMP"
+          if ($LASTEXITCODE -ne 0) { throw "The draft of $env:VERSION could not be fetched." }
+
+      # The apps of the users update only when the installer is the one latest.yml names.
+      - name: Look that latest.yml names this installer
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "Aivion-Setup-$env:VERSION.exe"
+          $latest = Get-Content (Join-Path $env:RUNNER_TEMP 'latest.yml') -Raw
+          $sha = [Security.Cryptography.SHA512]::Create()
+          $stream = [IO.File]::OpenRead($setup)
+          try { $hash = [Convert]::ToBase64String($sha.ComputeHash($stream)) } finally { $stream.Dispose() }
+          if ($latest -notmatch "(?m)^version: $([regex]::Escape($env:VERSION))\s*$") { throw "latest.yml does not name version $env:VERSION." }
+          if ($latest -notmatch "(?m)^sha512: $([regex]::Escape($hash))\s*$") { throw 'latest.yml names another installer than the one in the draft.' }
+          Write-Host '  ok    latest.yml names this installer'
+
+      - name: Install it as a buyer does, out of sight
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "Aivion-Setup-$env:VERSION.exe"
+          $installer = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "The installer ended with code $($installer.ExitCode)." }
+          $program = Join-Path $env:LOCALAPPDATA 'Programs\Aivion\Aivion.exe'
+          if (-not (Test-Path $program)) { throw "Aivion.exe is not where the installer puts it: $program" }
+          $installed = (Get-Item $program).VersionInfo.ProductVersion
+          if (-not $installed.StartsWith($env:VERSION)) { throw "The installer put version $installed in place, not $env:VERSION." }
+          Write-Host "  ok    installs as $env:VERSION, out of sight"
+
+      - name: Look at it
+        run: node .github/check/public-check.mjs
